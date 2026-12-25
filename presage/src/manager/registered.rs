@@ -1433,6 +1433,21 @@ impl<S: Store> Manager<S, Registered> {
             .await)
     }
 
+    /// [`Self::upload_attachment`], calling `progress` with the encrypted bytes handed to
+    /// the HTTP client so far (the total is the padded, encrypted size).
+    pub async fn upload_attachment_with_progress(
+        &self,
+        spec: AttachmentSpec,
+        contents: Vec<u8>,
+        progress: libsignal_service::push_service::UploadProgress,
+    ) -> Result<Result<AttachmentPointer, AttachmentUploadError>, Error<S::Error>> {
+        Ok(self
+            .new_message_sender()
+            .await?
+            .upload_attachment_with_progress(spec, contents, &mut rng(), Some(progress))
+            .await)
+    }
+
     /// Uploads attachments prior to linking them in a message.
     pub async fn upload_attachments(
         &self,
