@@ -1488,6 +1488,15 @@ impl<S: Store> Manager<S, Registered> {
         Ok(decrypt_group(master_key_bytes, encrypted_group)?)
     }
 
+    /// The token that proves our membership of a group to Signal's calling server, to
+    /// ask it whether the group has a call running. Opaque: pass it on as it is.
+    pub async fn group_call_token(&self, master_key_bytes: &[u8]) -> Result<String, Error<S::Error>> {
+        let mut groups_manager = Box::pin(self.groups_manager()).await?;
+        Ok(groups_manager
+            .group_call_token(&mut rand::rng(), master_key_bytes)
+            .await?)
+    }
+
     /// Sends one message in a group (v2). The `master_key_bytes` is required to have 32 elements.
     ///
     /// This method will automatically update the [DataMessage::expire_timer] if it is set to
