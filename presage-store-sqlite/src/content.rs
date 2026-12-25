@@ -550,7 +550,7 @@ impl ContentsStore for SqliteStore {
         let master_key = g.master_key.as_ref();
         let mut transaction = self.begin_write().await?;
         query!(
-            "INSERT OR REPLACE INTO groups VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT OR REPLACE INTO groups VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             master_key,
             g.title,
             g.revision,
@@ -562,6 +562,7 @@ impl ContentsStore for SqliteStore {
             g.pending_members,
             g.requesting_members,
             g.disappearing_messages_timer,
+            g.announcements_only,
         )
         .execute(&mut *transaction)
         .await?;
@@ -699,7 +700,8 @@ impl ContentsStore for SqliteStore {
                 members AS "members: _",
                 pending_members AS "pending_members: _",
                 requesting_members AS "requesting_members: _",
-                disappearing_messages_timer
+                disappearing_messages_timer,
+                announcements_only AS "announcements_only: bool"
             FROM groups"#,
         )
         .fetch_all(&self.db)
@@ -725,7 +727,8 @@ impl ContentsStore for SqliteStore {
                 members AS "members: _",
                 pending_members AS "pending_members: _",
                 requesting_members AS "requesting_members: _",
-                disappearing_messages_timer
+                disappearing_messages_timer,
+                announcements_only AS "announcements_only: bool"
             FROM groups
             WHERE master_key = ?
             LIMIT 1"#,
@@ -1087,9 +1090,35 @@ mod test {
             requesting_members: vec![],
             invite_link_password: vec![],
             description: None,
+            announcements_only: false,
         };
         store.save_group(master_key, group).await?;
         assert!(!store.is_group_left(master_key).await?);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_group_keeps_whether_only_admins_send() -> Result<(), Box<dyn std::error::Error>> {
+        let store = SqliteStore::open(":memory:", OnNewIdentity::Trust).await?;
+        let master_key = [2u8; 32];
+        let group = Group {
+            title: "announcements".into(),
+            avatar: String::new(),
+            disappearing_messages_timer: None,
+            access_control: None,
+            revision: 1,
+            members: vec![],
+            pending_members: vec![],
+            requesting_members: vec![],
+            invite_link_password: vec![],
+            description: None,
+            announcements_only: true,
+        };
+        store.save_group(master_key, group).await?;
+        assert!(store.group(master_key).await?.unwrap().announcements_only);
+        let (_, listed) = store.groups().await?.next().unwrap()?;
+        assert!(listed.announcements_only);
 
         Ok(())
     }

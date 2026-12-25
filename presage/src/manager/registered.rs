@@ -88,6 +88,16 @@ pub enum RegistrationType {
     Secondary,
 }
 
+/// What [Manager::send_message_to_group_members] did.
+#[derive(Debug)]
+pub struct GroupSendReport {
+    /// The message as sent (and, for a first send, saved).
+    pub content: Content,
+    /// Each member it went to, with the outcome. [MessageSenderError::NotFound] means the
+    /// member's account is gone.
+    pub results: Vec<(Aci, Result<(), MessageSenderError>)>,
+}
+
 /// Manager state when the client is registered and can send and receive messages from Signal
 #[derive(Clone)]
 pub struct Registered {
@@ -1469,12 +1479,46 @@ impl<S: Store> Manager<S, Registered> {
     /// This method will automatically update the [DataMessage::expire_timer] if it is set to
     /// [None] such that the chat will keep the current expire timer, as well as potentially attach
     /// link previews. The actually sent message is returned.
+    ///
+    /// It fails if sending to any member failed, except members whose account is gone; see
+    /// [Self::send_message_to_group_members] for each member's outcome.
     pub async fn send_message_to_group(
         &mut self,
         master_key_bytes: &[u8],
         message: impl Into<ContentBody>,
         timestamp: u64,
     ) -> Result<Content, Error<S::Error>> {
+        let report = self
+            .send_message_to_group_members(master_key_bytes, message, timestamp, None)
+            .await?;
+        // TODO: Handle the NotFound error in the future by removing all sessions to this UUID and marking it as unregistered, not sending any messages to this contact anymore.
+        for (aci, result) in report.results {
+            match result {
+                Ok(()) => {}
+                // Ignore any NotFound errors, those mean that e.g. some contact in a group deleted his account.
+                Err(MessageSenderError::NotFound { .. }) => {
+                    debug!(service_id = %aci.service_id_string(), "recipient not found, skipping sent message result");
+                }
+                // return first error if any
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(report.content)
+    }
+
+    /// Sends one message in a group (v2), as [Self::send_message_to_group], and reports each
+    /// member's outcome instead of failing on the first one.
+    ///
+    /// With `only`, it goes to those members alone (those still in the group), to retry a
+    /// send that missed them: same `timestamp` and message, no new sent transcript to our
+    /// other devices, and nothing saved again.
+    pub async fn send_message_to_group_members(
+        &mut self,
+        master_key_bytes: &[u8],
+        message: impl Into<ContentBody>,
+        timestamp: u64,
+        only: Option<&[Aci]>,
+    ) -> Result<GroupSendReport, Error<S::Error>> {
         let mut content_body = message.into();
         let master_key_bytes = master_key_bytes
             .try_into()
@@ -1507,11 +1551,15 @@ impl<S: Store> Manager<S, Registered> {
 
         let sender_certificate = self.sender_certificate().await?;
         let mut recipients = Vec::new();
+        let me = self.state.data.service_ids.aci();
+        let mut members = Vec::new();
         for member in group
             .members
             .into_iter()
-            .filter(|m| m.aci != self.state.data.service_ids.aci())
+            .filter(|m| m.aci != me)
+            .filter(|m| only.is_none_or(|only| only.contains(&m.aci)))
         {
+            members.push(member.aci);
             let unidentified_access = self
                 .unidentified_access(&member.aci.into(), &sender_certificate)
                 .await?;
@@ -1524,24 +1572,23 @@ impl<S: Store> Manager<S, Registered> {
         }
 
         let online_only = false;
+        // A retry goes to the members it missed: our other devices have the transcript.
+        let sync = only.is_none();
         let results = sender
-            .send_message_to_group(recipients, content_body.clone(), timestamp, online_only)
+            .send_message_to_group_with_sync(
+                recipients,
+                content_body.clone(),
+                timestamp,
+                online_only,
+                sync,
+            )
             .await;
 
-        // TODO: Handle the NotFound error in the future by removing all sessions to this UUID and marking it as unregistered, not sending any messages to this contact anymore.
-        results
+        let results = members
             .into_iter()
-            .find(|res| match res {
-                Ok(_) => false,
-                // Ignore any NotFound errors, those mean that e.g. some contact in a group deleted his account.
-                Err(MessageSenderError::NotFound { service_id }) => {
-                    debug!(service_id = %service_id.service_id_string(), "recipient not found, skipping sent message result");
-                    false
-                }
-                // return first error if any
-                Err(_) => true,
-            })
-            .transpose()?;
+            .zip(results)
+            .map(|(aci, result)| (aci, result.map(|_| ())))
+            .collect();
 
         if let (Some(body), Some(data_message)) = (full_body, data_message_mut(&mut content_body)) {
             data_message.body = Some(body);
@@ -1564,16 +1611,19 @@ impl<S: Store> Manager<S, Registered> {
             body: content_body,
         };
 
-        let mut identified_websocket = self.identified_websocket(false).await?;
-        save_message(
-            &mut self.store,
-            &mut identified_websocket,
-            content.clone(),
-            Some(thread),
-        )
-        .await?;
+        // A retry's message is in the store already.
+        if only.is_none() {
+            let mut identified_websocket = self.identified_websocket(false).await?;
+            save_message(
+                &mut self.store,
+                &mut identified_websocket,
+                content.clone(),
+                Some(thread),
+            )
+            .await?;
+        }
 
-        Ok(content)
+        Ok(GroupSendReport { content, results })
     }
 
     async fn attach_long_text(
