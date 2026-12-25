@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT\n                master_key,\n                title,\n                revision AS \"revision: _\",\n                invite_link_password,\n                access_control AS \"access_control: _\",\n                avatar,\n                description,\n                members AS \"members: _\",\n                pending_members AS \"pending_members: _\",\n                requesting_members AS \"requesting_members: _\",\n                disappearing_messages_timer,\n                announcements_only AS \"announcements_only: bool\"\n            FROM groups",
+  "query": "SELECT\n                master_key,\n                title,\n                revision AS \"revision: _\",\n                invite_link_password,\n                access_control AS \"access_control: _\",\n                avatar,\n                description,\n                members AS \"members: _\",\n                pending_members AS \"pending_members: _\",\n                requesting_members AS \"requesting_members: _\",\n                disappearing_messages_timer\n            FROM groups\n            WHERE master_key = ?\n            LIMIT 1",
   "describe": {
     "columns": [
       {
@@ -123,21 +123,10 @@
             "name": "disappearing_messages_timer"
           }
         }
-      },
-      {
-        "name": "announcements_only: bool",
-        "ordinal": 11,
-        "type_info": "Bool",
-        "origin": {
-          "Table": {
-            "table": "groups",
-            "name": "announcements_only"
-          }
-        }
       }
     ],
     "parameters": {
-      "Right": 0
+      "Right": 1
     },
     "nullable": [
       false,
@@ -150,9 +139,8 @@
       false,
       false,
       false,
-      true,
-      false
+      true
     ]
   },
-  "hash": "650fc607e9e2210b6a376ae1839a87078f20132881be64695371b1d2b8391cf3"
+  "hash": "83fc781fcfd1d72c1fb16c61ea382f1730727cf9fd8d68102d4030d9958e722f"
 }

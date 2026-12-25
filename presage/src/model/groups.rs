@@ -34,23 +34,12 @@ pub struct Group {
     pub requesting_members: Vec<RequestingMember>,
     pub invite_link_password: Vec<u8>,
     pub description: Option<String>,
-    /// Only admins may send messages ("announcement-only" group).
-    #[serde(default)]
-    pub announcements_only: bool,
 }
 
 impl Group {
     /// Whether `aci` is a full member (not only invited or requesting to join).
     pub fn is_member(&self, aci: &Aci) -> bool {
         self.members.iter().any(|member| member.aci == *aci)
-    }
-
-    /// Whether `aci` may send messages here: a full member, and an admin when only admins
-    /// may send.
-    pub fn can_send(&self, aci: &Aci) -> bool {
-        self.members.iter().any(|member| {
-            member.aci == *aci && (!self.announcements_only || member.role == Role::Administrator)
-        })
     }
 }
 
@@ -107,7 +96,6 @@ impl From<libsignal_service::groups_v2::Group> for Group {
                 .collect(),
             invite_link_password: val.invite_link_password,
             description: val.description_text,
-            announcements_only: val.announcements_only,
         }
     }
 }

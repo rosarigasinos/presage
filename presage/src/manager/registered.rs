@@ -1474,6 +1474,20 @@ impl<S: Store> Manager<S, Registered> {
         Ok(upload.await)
     }
 
+    /// Fetches a group's current state from the group server and decrypts it, without
+    /// saving anything: for what the store doesn't keep, such as `announcements_only`. The
+    /// server refuses (`Unauthorized`) a group the account isn't a member of.
+    pub async fn fetch_group(
+        &self,
+        master_key_bytes: &[u8],
+    ) -> Result<libsignal_service::groups_v2::Group, Error<S::Error>> {
+        let mut groups_manager = Box::pin(self.groups_manager()).await?;
+        let encrypted_group = groups_manager
+            .fetch_encrypted_group(&mut rand::rng(), master_key_bytes)
+            .await?;
+        Ok(decrypt_group(master_key_bytes, encrypted_group)?)
+    }
+
     /// Sends one message in a group (v2). The `master_key_bytes` is required to have 32 elements.
     ///
     /// This method will automatically update the [DataMessage::expire_timer] if it is set to
