@@ -818,7 +818,7 @@ impl IdentityKeyStore for SqliteProtocolStore {
         &self,
         address: &ProtocolAddress,
         identity: &IdentityKey,
-        _direction: Direction,
+        direction: Direction,
     ) -> Result<bool, SignalProtocolError> {
         if let Some(trusted_key) = self.get_identity(address).await? {
             // when we encounter some identity we know, we need to decide whether we trust it or not
@@ -828,6 +828,15 @@ impl IdentityKeyStore for SqliteProtocolStore {
                 match self.store.trust_new_identities {
                     OnNewIdentity::Trust => Ok(true),
                     OnNewIdentity::Reject => Ok(false),
+                    OnNewIdentity::TrustReceivingOnly => match direction {
+                        Direction::Receiving => Ok(true),
+                        Direction::Sending => {
+                            // keep the new key so the app sees the change, and stop
+                            // this send before it is encrypted
+                            self.clone().save_identity(address, identity).await?;
+                            Ok(false)
+                        }
+                    },
                 }
             }
         } else {
@@ -1271,6 +1280,49 @@ mod test {
                 .is_empty()
         );
         assert_eq!(protocol_store.delete_all_sessions(&pni).await?, 2);
+
+        Ok(())
+    }
+    #[tokio::test]
+    async fn changed_identity_is_refused_once_when_sending()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let sqlite_store = SqliteStore::open(":memory:", OnNewIdentity::TrustReceivingOnly).await?;
+        let mut protocol_store = SqliteProtocolStore {
+            store: sqlite_store,
+            identity: IdentityType::Aci,
+        };
+        let address = ProtocolAddress::new("ana".to_owned(), DeviceId::new(1)?);
+        let old = *IdentityKeyPair::generate(&mut rand::rng()).identity_key();
+        let new = *IdentityKeyPair::generate(&mut rand::rng()).identity_key();
+
+        // first use is trusted both ways
+        assert!(
+            protocol_store
+                .is_trusted_identity(&address, &old, Direction::Sending)
+                .await?
+        );
+        protocol_store.save_identity(&address, &old).await?;
+
+        // a change is trusted when receiving, and nothing is saved
+        assert!(
+            protocol_store
+                .is_trusted_identity(&address, &new, Direction::Receiving)
+                .await?
+        );
+        assert_eq!(protocol_store.get_identity(&address).await?, Some(old));
+
+        // when sending, it is refused once and the new key is kept
+        assert!(
+            !protocol_store
+                .is_trusted_identity(&address, &new, Direction::Sending)
+                .await?
+        );
+        assert_eq!(protocol_store.get_identity(&address).await?, Some(new));
+        assert!(
+            protocol_store
+                .is_trusted_identity(&address, &new, Direction::Sending)
+                .await?
+        );
 
         Ok(())
     }
