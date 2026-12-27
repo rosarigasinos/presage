@@ -17,7 +17,7 @@ use libsignal_service::{
     configuration::{ServiceConfiguration, SignalServers},
     content::{Content, ContentBody, Metadata},
     encrypt_device_name,
-    groups_v2::{decrypt_group, GroupsManager, InMemoryCredentialsCache},
+    groups_v2::{decrypt_group, GroupOperations, GroupsManager, InMemoryCredentialsCache},
     messagepipe::{Incoming, MessagePipe, ServiceCredentials},
     prelude::{phonenumber::PhoneNumber, MessageSenderError, ProtobufMessage, ServiceError, Uuid},
     profile_cipher::ProfileCipher,
@@ -1490,11 +1490,69 @@ impl<S: Store> Manager<S, Registered> {
 
     /// The token that proves our membership of a group to Signal's calling server, to
     /// ask it whether the group has a call running. Opaque: pass it on as it is.
-    pub async fn group_call_token(&self, master_key_bytes: &[u8]) -> Result<String, Error<S::Error>> {
+    pub async fn group_call_token(
+        &self,
+        master_key_bytes: &[u8],
+    ) -> Result<String, Error<S::Error>> {
         let mut groups_manager = Box::pin(self.groups_manager()).await?;
         Ok(groups_manager
             .group_call_token(&mut rand::rng(), master_key_bytes)
             .await?)
+    }
+
+    /// Sets a group's disappearing-message timer, in seconds (0 turns it off), and tells
+    /// the members. The group server checks that the account may change it (an admin, or
+    /// any member when the group allows that) and signs the change; the group's new state
+    /// is saved, and the change goes to the members with the message, at `timestamp`, as
+    /// Signal's apps send it. Returns the sent message.
+    pub async fn set_group_disappearing_timer(
+        &mut self,
+        master_key_bytes: &[u8],
+        seconds: u32,
+        timestamp: u64,
+    ) -> Result<Content, Error<S::Error>> {
+        let master_key: GroupMasterKeyBytes = master_key_bytes.try_into()?;
+        let mut groups_manager = Box::pin(self.groups_manager()).await?;
+        let current = decrypt_group(
+            master_key_bytes,
+            groups_manager
+                .fetch_encrypted_group(&mut rand::rng(), master_key_bytes)
+                .await?,
+        )?;
+        let revision = current.version + 1;
+        let operations = GroupOperations::new(GroupSecretParams::derive_from_master_key(
+            GroupMasterKey::new(master_key),
+        ));
+        let actions = libsignal_service::proto::group_change::Actions {
+            version: revision,
+            modify_disappearing_message_timer: Some(
+                operations
+                    .build_modify_disappearing_messages_timer_action(seconds, &mut rand::rng()),
+            ),
+            ..Default::default()
+        };
+        let change = groups_manager
+            .modify_group(&mut rand::rng(), master_key_bytes, actions)
+            .await?;
+        let updated = decrypt_group(
+            master_key_bytes,
+            groups_manager
+                .fetch_encrypted_group(&mut rand::rng(), master_key_bytes)
+                .await?,
+        )?;
+        self.store.save_group(master_key, updated).await?;
+        let message = DataMessage {
+            expire_timer: Some(seconds),
+            group_v2: Some(GroupContextV2 {
+                master_key: Some(master_key.to_vec()),
+                revision: Some(revision),
+                group_change: Some(change.encode_to_vec()),
+            }),
+            timestamp: Some(timestamp),
+            ..Default::default()
+        };
+        self.send_message_to_group(master_key_bytes, message, timestamp)
+            .await
     }
 
     /// Sends one message in a group (v2). The `master_key_bytes` is required to have 32 elements.
@@ -1565,10 +1623,12 @@ impl<S: Store> Manager<S, Registered> {
         };
 
         if let ContentBody::DataMessage(message) = &mut content_body {
+            // A group change the caller made (`set_group_disappearing_timer`) goes along.
+            let group_change = message.group_v2.take().and_then(|g| g.group_change);
             message.group_v2 = Some(GroupContextV2 {
                 master_key: Some(master_key_bytes.to_vec()),
                 revision: Some(group.revision),
-                group_change: None,
+                group_change,
             });
         }
 
