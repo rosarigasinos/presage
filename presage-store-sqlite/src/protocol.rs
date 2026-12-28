@@ -116,6 +116,10 @@ impl SessionStore for SqliteProtocolStore {
 
 #[async_trait(?Send)]
 impl SessionStoreExt for SqliteProtocolStore {
+    fn session_lock(&self) -> Option<presage::libsignal_service::session_store::SessionLock> {
+        Some(std::sync::Arc::clone(&self.store.session_lock))
+    }
+
     /// Get the IDs of all known sub devices with active sessions for a recipient.
     ///
     /// This should return every device except for the main device [DEFAULT_DEVICE_ID].
@@ -1241,6 +1245,30 @@ mod test {
                 .is_err()
         );
 
+        Ok(())
+    }
+
+    /// Every handle on one account's sessions holds the same lock: clones, and both the
+    /// ACI and PNI stores. Another account has its own.
+    #[tokio::test]
+    async fn one_account_s_sessions_share_one_lock() -> Result<(), Box<dyn std::error::Error>> {
+        use presage::store::Store as _;
+        let store = SqliteStore::open(":memory:", OnNewIdentity::Trust).await?;
+        let other = SqliteStore::open(":memory:", OnNewIdentity::Trust).await?;
+        let lock = |s: &SqliteProtocolStore| s.session_lock().expect("a lock");
+        let aci = lock(&store.aci_protocol_store());
+        assert!(std::sync::Arc::ptr_eq(
+            &aci,
+            &lock(&store.clone().aci_protocol_store())
+        ));
+        assert!(std::sync::Arc::ptr_eq(
+            &aci,
+            &lock(&store.pni_protocol_store())
+        ));
+        assert!(!std::sync::Arc::ptr_eq(
+            &aci,
+            &lock(&other.aci_protocol_store())
+        ));
         Ok(())
     }
 

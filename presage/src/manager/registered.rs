@@ -1785,10 +1785,14 @@ impl<S: Store> Manager<S, Registered> {
     /// Clears all sessions established with [recipient](ServiceId).
     pub async fn clear_sessions(&self, recipient: &ServiceId) -> Result<(), Error<S::Error>> {
         use libsignal_service::session_store::SessionStoreExt;
-        self.store
-            .aci_protocol_store()
-            .delete_all_sessions(recipient)
-            .await?;
+        let aci = self.store.aci_protocol_store();
+        // Not beside a decrypt or an encrypt that would store the session back.
+        let lock = aci.session_lock();
+        let _held = match &lock {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
+        };
+        aci.delete_all_sessions(recipient).await?;
         self.store
             .pni_protocol_store()
             .delete_all_sessions(recipient)
@@ -1979,6 +1983,13 @@ impl<S: Store> Manager<S, Registered> {
                 .expect("Recipient to be given as ACI")
                 .to_protocol_address(device)
                 .expect("Could not construct protocol address from recipient");
+            // Load to store under the session lock, as libsignal-service's own
+            // operations (SessionStoreExt::session_lock).
+            let lock = libsignal_service::session_store::SessionStoreExt::session_lock(&store);
+            let _held = match &lock {
+                Some(lock) => Some(lock.lock().await),
+                None => None,
+            };
             if let Some(mut session) = store.load_session(&address).await? {
                 session.archive_current_state()?;
                 store.store_session(&address, &session).await?;

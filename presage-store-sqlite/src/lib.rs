@@ -29,6 +29,12 @@ use crate::error::SqlxErrorExt;
 pub struct SqliteStore {
     pub(crate) db: SqlitePool,
     pub(crate) trust_new_identities: OnNewIdentity,
+    /// Held by every session operation on this account, from load to store
+    /// ([`SessionStoreExt::session_lock`]); shared by every clone and by both the ACI
+    /// and PNI protocol stores.
+    ///
+    /// [`SessionStoreExt::session_lock`]: presage::libsignal_service::session_store::SessionStoreExt::session_lock
+    pub(crate) session_lock: presage::libsignal_service::session_store::SessionLock,
 }
 
 impl SqliteStore {
@@ -85,6 +91,7 @@ impl SqliteStore {
         Ok(Self {
             db,
             trust_new_identities,
+            session_lock: presage::libsignal_service::session_store::new_session_lock(),
         })
     }
 }
