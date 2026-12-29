@@ -816,12 +816,16 @@ impl<S: Store> Manager<S, Registered> {
                                     match saved {
                                         Ok(()) => {}
                                         // Lunfa: the store failed (busy, disk): nothing written,
-                                        // nothing acknowledged, so the copy the server sends
-                                        // again decrypts as this one did.
+                                        // nothing acknowledged, and nothing after it handled
+                                        // either: the queue comes again from this message, in
+                                        // order, and the copy decrypts as this one did.
                                         Err(error @ (Error::Store(_) | Error::IoError(_))) => {
                                             error!(%error, "error saving message to store; it will come again");
                                             drop(opened);
                                             drop(ack);
+                                            if state.receive_again_from_here().await.is_err() {
+                                                return None;
+                                            }
                                             continue;
                                         }
                                         // The message itself can't be kept (a sync with a bad
@@ -1242,6 +1246,9 @@ impl<S: Store> Manager<S, Registered> {
                                     error!(%error, "could not open an envelope for a store error; it will come again");
                                     drop(opened);
                                     drop(ack);
+                                    if state.receive_again_from_here().await.is_err() {
+                                        return None;
+                                    }
                                 }
                                 Err(error) => {
                                     // It can't be decrypted on a second try either.
@@ -2797,6 +2804,20 @@ impl<S: Store> StreamState<S> {
                 }
             });
         }
+    }
+
+    /// Lunfa: after a message that wasn't handled (its store failed), takes the queue
+    /// again from it on a new connection (the server closes the old one), so nothing
+    /// after it is handled first. Out of order, its copy could be refused for good: the
+    /// post-quantum ratchet only goes back so far. Waits a second first, so a store that
+    /// keeps failing doesn't spin.
+    async fn receive_again_from_here(&mut self) -> Result<(), Error<S::Error>> {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        self.reconnect_identified_websocket()
+            .await
+            .inspect_err(|error| {
+                error!(%error, "could not reconnect to take the queue again");
+            })
     }
 
     async fn reconnect_identified_websocket(&mut self) -> Result<(), Error<S::Error>> {
