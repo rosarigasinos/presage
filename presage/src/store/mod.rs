@@ -503,6 +503,15 @@ pub trait ProtocolWrites {
         &mut self,
         writes: Vec<ProtocolWrite>,
     ) -> Result<(), libsignal_service::protocol::SignalProtocolError>;
+
+    /// Whether `base_key` was already used with this last-resort Kyber prekey pair, so a
+    /// replay is refused while decrypting, before anything is saved.
+    async fn base_key_seen(
+        &self,
+        kyber_prekey_id: libsignal_service::protocol::KyberPreKeyId,
+        ec_prekey_id: libsignal_service::protocol::SignedPreKeyId,
+        base_key: &libsignal_service::protocol::PublicKey,
+    ) -> Result<bool, libsignal_service::protocol::SignalProtocolError>;
 }
 
 /// The manager store trait combining all other stores into a single one

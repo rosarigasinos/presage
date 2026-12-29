@@ -240,6 +240,29 @@ impl SqliteProtocolStore {
 
 #[async_trait(?Send)]
 impl ProtocolWrites for SqliteProtocolStore {
+    async fn base_key_seen(
+        &self,
+        kyber_prekey_id: KyberPreKeyId,
+        ec_prekey_id: SignedPreKeyId,
+        base_key: &PublicKey,
+    ) -> Result<bool, SignalProtocolError> {
+        let kyber_prekey_id: u32 = kyber_prekey_id.into();
+        let ec_prekey_id: u32 = ec_prekey_id.into();
+        let base_key = base_key.serialize();
+        // Only last-resort keys are recorded here, so a row means a replay.
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM base_keys_seen WHERE identity = ?1
+                AND kyber_pre_key_id = ?2 AND signed_pre_key_id = ?3 AND base_key = ?4)",
+        )
+        .bind(self.identity)
+        .bind(kyber_prekey_id)
+        .bind(ec_prekey_id)
+        .bind(base_key)
+        .fetch_one(&self.store.db)
+        .await
+        .into_protocol_error()
+    }
+
     async fn write_all(&mut self, writes: Vec<ProtocolWrite>) -> Result<(), SignalProtocolError> {
         let mut tx = self.store.begin_write().await.into_protocol_error()?;
         for write in writes {
@@ -1311,9 +1334,20 @@ mod test {
             .store_last_resort_kyber_pre_key(id, &kyber_pre_key_record)
             .await?;
         assert!(protocol_store.get_kyber_pre_key(id).await.is_ok());
+        assert!(
+            !protocol_store
+                .base_key_seen(id, ec_prekey_id, &keypair.public_key)
+                .await?
+        );
         protocol_store
             .mark_kyber_pre_key_used(id, ec_prekey_id, &keypair.public_key)
             .await?;
+        // Lunfa: what a held-back decrypt checks before the write.
+        assert!(
+            protocol_store
+                .base_key_seen(id, ec_prekey_id, &keypair.public_key)
+                .await?
+        );
         assert!(protocol_store.get_kyber_pre_key(id).await.is_ok());
         assert!(
             protocol_store

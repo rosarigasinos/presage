@@ -813,13 +813,23 @@ impl<S: Store> Manager<S, Registered> {
                                         None,
                                     )
                                     .await;
-                                    if let Err(error) = saved {
-                                        // Lunfa: nothing written, nothing acknowledged: the copy
-                                        // the server sends again decrypts as this one did.
-                                        error!(%error, "error saving message to store; it will come again");
-                                        drop(opened);
-                                        drop(ack);
-                                        continue;
+                                    match saved {
+                                        Ok(()) => {}
+                                        // Lunfa: the store failed (busy, disk): nothing written,
+                                        // nothing acknowledged, so the copy the server sends
+                                        // again decrypts as this one did.
+                                        Err(error @ (Error::Store(_) | Error::IoError(_))) => {
+                                            error!(%error, "error saving message to store; it will come again");
+                                            drop(opened);
+                                            drop(ack);
+                                            continue;
+                                        }
+                                        // The message itself can't be kept (a sync with a bad
+                                        // destination or group key): another copy wouldn't save
+                                        // either, so it's handled as before, shown but not kept.
+                                        Err(error) => {
+                                            error!(%error, "message can't be saved to the store");
+                                        }
                                     }
                                     // Lunfa: a delivery receipt only once it's saved.
                                     if let Some(timestamp) = delivery_receipt_timestamp(&content) {

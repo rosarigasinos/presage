@@ -250,7 +250,13 @@ where
 #[async_trait(?Send)]
 impl<S> KyberPreKeyStore for Deferred<S>
 where
-    S: SessionStore + PreKeyStore + KyberPreKeyStore + IdentityKeyStore + SenderKeyStore + Clone,
+    S: SessionStore
+        + PreKeyStore
+        + KyberPreKeyStore
+        + IdentityKeyStore
+        + SenderKeyStore
+        + ProtocolWrites
+        + Clone,
 {
     async fn get_kyber_pre_key(&self, id: KyberPreKeyId) -> Result<KyberPreKeyRecord> {
         self.inner.get_kyber_pre_key(id).await
@@ -270,12 +276,22 @@ where
         signed: SignedPreKeyId,
         base_key: &PublicKey,
     ) -> Result<()> {
+        // The write waits, but a reused base key is refused now, as the store would.
+        if self.inner.base_key_seen(id, signed, base_key).await? {
+            return Err(SignalProtocolError::InvalidMessage(
+                libsignal_service::protocol::CiphertextMessageType::PreKey,
+                "reused base key".to_owned(),
+            ));
+        }
         self.keep(Write::KyberUsed(id, signed, *base_key));
         Ok(())
     }
 }
 
-impl<S> ProtocolStore for Deferred<S> where S: ProtocolStore + SenderKeyStore + Clone {}
+impl<S> ProtocolStore for Deferred<S> where
+    S: ProtocolStore + SenderKeyStore + ProtocolWrites + Clone
+{
+}
 
 #[async_trait(?Send)]
 impl<S> SenderKeyStore for Deferred<S>
