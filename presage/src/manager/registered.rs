@@ -723,6 +723,12 @@ impl<S: Store> Manager<S, Registered> {
         let incoming_messages_stream = futures::stream::unfold(init, |mut state| {
             async move {
                 loop {
+                    if state.receive_again {
+                        state.receive_again = false;
+                        if state.receive_again_from_here().await.is_err() {
+                            return None;
+                        }
+                    }
                     match state.encrypted_messages.next().await {
                         // Lunfa: acknowledged only once handled for good (saved, or dropped
                         // on purpose), so one in flight when the process dies comes again.
@@ -814,7 +820,7 @@ impl<S: Store> Manager<S, Registered> {
                                     )
                                     .await;
                                     match saved {
-                                        Ok(()) => {}
+                                        Ok(()) => state.store_backoff = STORE_BACKOFF.0,
                                         // Lunfa: the store failed (busy, disk): nothing written,
                                         // nothing acknowledged, and nothing after it handled
                                         // either: the queue comes again from this message, in
@@ -823,10 +829,8 @@ impl<S: Store> Manager<S, Registered> {
                                             error!(%error, "error saving message to store; it will come again");
                                             drop(opened);
                                             drop(ack);
-                                            if state.receive_again_from_here().await.is_err() {
-                                                return None;
-                                            }
-                                            continue;
+                                            state.receive_again = true;
+                                            return Some((Received::StoreFailed, state));
                                         }
                                         // The message itself can't be kept (a sync with a bad
                                         // destination or group key): another copy wouldn't save
@@ -1246,9 +1250,8 @@ impl<S: Store> Manager<S, Registered> {
                                     error!(%error, "could not open an envelope for a store error; it will come again");
                                     drop(opened);
                                     drop(ack);
-                                    if state.receive_again_from_here().await.is_err() {
-                                        return None;
-                                    }
+                                    state.receive_again = true;
+                                    return Some((Received::StoreFailed, state));
                                 }
                                 Err(error) => {
                                     // It can't be decrypted on a second try either.
@@ -2733,6 +2736,12 @@ async fn download_sticker<C: ContentsStore>(
     Ok(ciphertext)
 }
 
+/// Lunfa: the first and longest wait before taking the queue again after a store failure.
+const STORE_BACKOFF: (std::time::Duration, std::time::Duration) = (
+    std::time::Duration::from_secs(1),
+    std::time::Duration::from_secs(60),
+);
+
 /// Lunfa: each envelope with what acknowledges it, sent once it's saved.
 type EncryptedMessages = Pin<Box<dyn Stream<Item = Result<(Incoming, Ack), ServiceError>> + Send>>;
 
@@ -2750,6 +2759,10 @@ struct StreamState<S: Store> {
     pending_delivery_receipts: HashMap<ServiceId, Vec<u64>>,
     pending_delivery_receipts_count: usize,
     queue_empty: bool,
+    /// Lunfa: take the queue again (after a store failure) before the next envelope.
+    receive_again: bool,
+    /// Lunfa: how long to wait before that, doubled each time until a save works.
+    store_backoff: std::time::Duration,
 }
 
 // Same batch size as Signal-Android's `IncomingMessageObserver`.
@@ -2770,6 +2783,8 @@ impl<S: Store> StreamState<S> {
             pending_delivery_receipts: HashMap::new(),
             pending_delivery_receipts_count: 0,
             queue_empty: false,
+            receive_again: false,
+            store_backoff: STORE_BACKOFF.0,
             manager,
         })
     }
@@ -2809,10 +2824,11 @@ impl<S: Store> StreamState<S> {
     /// Lunfa: after a message that wasn't handled (its store failed), takes the queue
     /// again from it on a new connection (the server closes the old one), so nothing
     /// after it is handled first. Out of order, its copy could be refused for good: the
-    /// post-quantum ratchet only goes back so far. Waits a second first, so a store that
-    /// keeps failing doesn't spin.
+    /// post-quantum ratchet only goes back so far. Backs off while the store keeps
+    /// failing (a full disk fails at once), so it doesn't reconnect every second.
     async fn receive_again_from_here(&mut self) -> Result<(), Error<S::Error>> {
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        tokio::time::sleep(self.store_backoff).await;
+        self.store_backoff = (self.store_backoff * 2).min(STORE_BACKOFF.1);
         self.reconnect_identified_websocket()
             .await
             .inspect_err(|error| {

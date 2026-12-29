@@ -12,4 +12,9 @@ pub enum Received {
 
     /// Incoming decrypted message with metadata and content
     Content(Box<Content>),
+
+    /// A message couldn't be saved because the store failed (busy, disk full). It isn't
+    /// acknowledged: the queue is taken again from it, after a wait that grows while the
+    /// store keeps failing.
+    StoreFailed,
 }
