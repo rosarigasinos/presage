@@ -19,6 +19,8 @@ libsignal-service = { git = "https://github.com/whisperfish/libsignal-service-rs
 base64 = "0.22"
 chrono = "0.4"
 futures = "0.3"
+# Lunfa: manager/deferred.rs implements libsignal's async store traits.
+async-trait = "0.1"
 hex = "0.4.3"
 rand = "0.9"
 serde = "1.0"

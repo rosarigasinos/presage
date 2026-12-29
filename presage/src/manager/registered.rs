@@ -18,7 +18,7 @@ use libsignal_service::{
     content::{Content, ContentBody, Metadata},
     encrypt_device_name,
     groups_v2::{decrypt_group, GroupOperations, GroupsManager, InMemoryCredentialsCache},
-    messagepipe::{Incoming, MessagePipe, ServiceCredentials},
+    messagepipe::{Ack, Incoming, MessagePipe, ServiceCredentials},
     prelude::{phonenumber::PhoneNumber, MessageSenderError, ProtobufMessage, ServiceError, Uuid},
     profile_cipher::ProfileCipher,
     proto::{
@@ -63,6 +63,7 @@ use tokio::sync::Mutex;
 use tracing::{debug, error, info, trace, warn};
 use url::Url;
 
+use super::deferred::{Deferred, Held};
 use crate::model::contacts::Contact;
 use crate::model::previews;
 use crate::model::settings::Settings;
@@ -723,33 +724,52 @@ impl<S: Store> Manager<S, Registered> {
             async move {
                 loop {
                     match state.encrypted_messages.next().await {
-                        Some(Ok(Incoming::Envelope(envelope))) => {
+                        // Lunfa: acknowledged only once handled for good (saved, or dropped
+                        // on purpose), so one in flight when the process dies comes again.
+                        Some(Ok((Incoming::Envelope(envelope), ack))) => {
+                            // Lunfa: what the decrypt changed, written once the message is
+                            // saved, just before the ack (manager/deferred.rs).
+                            let opened;
                             let envelope = {
                                 // the permit is released at the end of the block (impl Drop)
                                 match envelope.parse_destination_service_id() {
                                     None => {
                                         warn!("Message has no destination service ID, dropping.");
+                                        ack.send();
                                         continue;
                                     }
                                     Some(ServiceId::Aci(_)) => {
-                                        state
+                                        let (store, held) = Deferred::take(
+                                            state.manager.store.aci_protocol_store(),
+                                        )
+                                        .await;
+                                        let opened_envelope = state
                                             .manager
-                                            .new_service_cipher_aci()
+                                            .service_cipher_aci(store.clone())
                                             .open_envelope(envelope, &mut rand::rng())
-                                            .await
+                                            .await;
+                                        opened = Opened::Aci(store, held);
+                                        opened_envelope
                                     }
                                     Some(ServiceId::Pni(pni)) => {
                                         if pni == state.manager.state.data.service_ids.pni()
                                             && envelope.parse_source_service_id().is_none()
                                         {
                                             warn!("Got a sealed sender message to our PNI? Invalid message, ignoring.");
+                                            ack.send();
                                             continue;
                                         }
-                                        state
+                                        let (store, held) = Deferred::take(
+                                            state.manager.store.pni_protocol_store(),
+                                        )
+                                        .await;
+                                        let opened_envelope = state
                                             .manager
-                                            .new_service_cipher_pni()
+                                            .service_cipher_pni(store.clone())
                                             .open_envelope(envelope, &mut rng())
-                                            .await
+                                            .await;
+                                        opened = Opened::Pni(store, held);
+                                        opened_envelope
                                     }
                                 }
                             };
@@ -758,6 +778,7 @@ impl<S: Store> Manager<S, Registered> {
                                     match is_blocked(&state.manager.store, &content).await {
                                         Ok(true) => {
                                             debug!(sender = %content.metadata.sender.service_id_string(), "dropping message from blocked contact or group");
+                                            opened.finish(ack).await;
                                             continue;
                                         }
                                         Ok(false) => {}
@@ -771,11 +792,49 @@ impl<S: Store> Manager<S, Registered> {
                                             error = ?e,
                                             "got error decrypting a message"
                                         );
+                                        opened.finish(ack).await;
                                         return Some((
                                             Received::DecryptionError(content.metadata.sender),
                                             state,
                                         ));
                                     }
+
+                                    // Lunfa: saved before anything that can wait on the network (the
+                                    // steps below), so the gap between decrypting it (which moves its
+                                    // session on: a copy could never be read again) and saving it is
+                                    // short. A long text is saved again below with its whole body.
+                                    let saved =
+                                        match state.manager.identified_websocket(false).await {
+                                            Ok(mut websocket) => {
+                                                save_message(
+                                                    &mut state.manager.store,
+                                                    &mut websocket,
+                                                    content.clone(),
+                                                    None,
+                                                )
+                                                .await
+                                            }
+                                            Err(error) => Err(error),
+                                        };
+                                    match saved {
+                                        // Lunfa: a delivery receipt only once it's saved.
+                                        Ok(()) => {
+                                            if let Some(timestamp) =
+                                                delivery_receipt_timestamp(&content)
+                                            {
+                                                state.queue_delivery_receipt(
+                                                    content.metadata.sender,
+                                                    timestamp,
+                                                );
+                                            }
+                                        }
+                                        Err(error) => {
+                                            error!(%error, "error saving message to store")
+                                        }
+                                    }
+                                    // Saved, or it never will be: its session has moved on, so
+                                    // a second copy couldn't be decrypted either.
+                                    opened.finish(ack).await;
 
                                     if let ContentBody::SynchronizeMessage(SyncMessage {
                                         content: Some(SyncContent::Request(request)),
@@ -1123,6 +1182,7 @@ impl<S: Store> Manager<S, Registered> {
                                         }
                                     }
 
+                                    let mut long_text = false;
                                     if let Some(data_message) = data_message_mut(&mut content.body)
                                     {
                                         if let Some(pointer) = data_message
@@ -1137,6 +1197,7 @@ impl<S: Store> Manager<S, Registered> {
                                                         String::from_utf8_lossy(&bytes)
                                                             .into_owned(),
                                                     );
+                                                    long_text = true;
                                                 }
                                                 Err(error) => {
                                                     warn!(%error, "failed to download long-text attachment, keeping truncated body")
@@ -1145,36 +1206,40 @@ impl<S: Store> Manager<S, Registered> {
                                         }
                                     }
 
-                                    if let Some(timestamp) = delivery_receipt_timestamp(&content) {
-                                        state.queue_delivery_receipt(
-                                            content.metadata.sender,
-                                            timestamp,
-                                        );
-                                    }
-
-                                    let saved =
-                                        match state.manager.identified_websocket(false).await {
-                                            Ok(mut websocket) => {
-                                                save_message(
-                                                    &mut state.manager.store,
-                                                    &mut websocket,
-                                                    content.clone(),
-                                                    None,
-                                                )
-                                                .await
-                                            }
-                                            Err(error) => Err(error),
-                                        };
-                                    if let Err(error) = saved {
-                                        error!(%error, "error saving message to store");
+                                    if long_text {
+                                        let saved =
+                                            match state.manager.identified_websocket(false).await {
+                                                Ok(mut websocket) => {
+                                                    save_message(
+                                                        &mut state.manager.store,
+                                                        &mut websocket,
+                                                        content.clone(),
+                                                        None,
+                                                    )
+                                                    .await
+                                                }
+                                                Err(error) => Err(error),
+                                            };
+                                        if let Err(error) = saved {
+                                            error!(%error, "error saving a long text's whole body");
+                                        }
                                     }
 
                                     return Some((Received::Content(Box::new(content)), state));
                                 }
                                 Ok(None) => {
-                                    debug!("empty envelope, message will be skipped!")
+                                    debug!("empty envelope, message will be skipped!");
+                                    opened.finish(ack).await;
+                                }
+                                // Lunfa: a copy of one already handled (it was saved, and the
+                                // process stopped before acknowledging it): nothing to show.
+                                Err(error) if is_duplicate(&error) => {
+                                    debug!("envelope already handled, skipping the copy");
+                                    opened.finish(ack).await;
                                 }
                                 Err(error) => {
+                                    // It can't be decrypted on a second try either.
+                                    opened.finish(ack).await;
                                     error!(%error, "error opening envelope, message will be skipped!");
                                     if let libsignal_service::prelude::ServiceError::SealedSenderDecryptionError(libsignal_service::cipher::SealedSenderDecryptionError { sender: Some(sender), .. }) = &error {
                                         if let Some(sender) = ServiceId::parse_from_service_id_string(sender.name()) {
@@ -1184,7 +1249,7 @@ impl<S: Store> Manager<S, Registered> {
                                 }
                             }
                         }
-                        Some(Ok(Incoming::QueueEmpty)) => {
+                        Some(Ok((Incoming::QueueEmpty, _already_acked))) => {
                             debug!("got empty queue");
                             state.queue_empty = true;
                             state.flush_delivery_receipts();
@@ -2154,9 +2219,16 @@ impl<S: Store> Manager<S, Registered> {
         ))
     }
 
-    fn new_service_cipher_aci(&self) -> ServiceCipher<S::AciStore> {
+    /// Lunfa: a cipher for our ACI over `store` (the receive loop's [`Deferred`] store).
+    fn service_cipher_aci<T>(&self, store: T) -> ServiceCipher<T>
+    where
+        T: libsignal_service::protocol::ProtocolStore
+            + libsignal_service::protocol::SenderKeyStore
+            + SessionStoreExt
+            + Clone,
+    {
         ServiceCipher::new(
-            self.store.aci_protocol_store(),
+            store,
             self.state
                 .service_configuration()
                 .unidentified_sender_trust_roots,
@@ -2167,14 +2239,34 @@ impl<S: Store> Manager<S, Registered> {
         )
     }
 
-    fn new_service_cipher_pni(&self) -> ServiceCipher<S::PniStore> {
+    /// Lunfa: a cipher for our PNI over `store` (the receive loop's [`Deferred`] store).
+    fn service_cipher_pni<T>(&self, store: T) -> ServiceCipher<T>
+    where
+        T: libsignal_service::protocol::ProtocolStore
+            + libsignal_service::protocol::SenderKeyStore
+            + SessionStoreExt
+            + Clone,
+    {
         ServiceCipher::new(
-            self.store.pni_protocol_store(),
+            store,
             self.state
                 .service_configuration()
                 .unidentified_sender_trust_roots,
             ProtocolAddress::new(
                 self.state.data.service_ids.pni().service_id_string(),
+                self.state.device_id(),
+            ),
+        )
+    }
+
+    fn new_service_cipher_aci(&self) -> ServiceCipher<S::AciStore> {
+        ServiceCipher::new(
+            self.store.aci_protocol_store(),
+            self.state
+                .service_configuration()
+                .unidentified_sender_trust_roots,
+            ProtocolAddress::new(
+                self.state.data.service_ids.aci().service_id_string(),
                 self.state.device_id(),
             ),
         )
@@ -2630,7 +2722,7 @@ async fn download_sticker<C: ContentsStore>(
 
 struct StreamState<S: Store> {
     manager: Manager<S, Registered>,
-    encrypted_messages: Pin<Box<dyn Stream<Item = Result<Incoming, ServiceError>> + Send>>,
+    encrypted_messages: Pin<Box<dyn Stream<Item = Result<(Incoming, Ack), ServiceError>> + Send>>,
     groups_manager: GroupsManager<InMemoryCredentialsCache>,
     message_sender: MessageSender<S::AciStore>,
     /// Delivery receipts batched while the queued messages are drained.
@@ -2650,7 +2742,9 @@ impl<S: Store> StreamState<S> {
         identified_websocket: SignalWebSocket<websocket::Identified>,
     ) -> Result<Self, Error<S::Error>> {
         Ok(Self {
-            encrypted_messages: Box::pin(MessagePipe::from_socket(identified_websocket).stream()),
+            encrypted_messages: Box::pin(
+                MessagePipe::from_socket(identified_websocket).stream_acked_later(),
+            ),
             groups_manager: Box::pin(manager.groups_manager()).await?,
             message_sender: manager.new_message_sender().await?,
             pending_delivery_receipts: HashMap::new(),
@@ -2695,11 +2789,51 @@ impl<S: Store> StreamState<S> {
     async fn reconnect_identified_websocket(&mut self) -> Result<(), Error<S::Error>> {
         let ws = self.manager.identified_websocket(true).await?;
         self.message_sender = self.manager.new_message_sender().await?;
-        self.encrypted_messages = Box::pin(MessagePipe::from_socket(ws).stream());
+        self.encrypted_messages = Box::pin(MessagePipe::from_socket(ws).stream_acked_later());
         // The new socket drains its own queue first.
         self.queue_empty = false;
         debug!("reconnected identified websocket");
         Ok(())
+    }
+}
+
+/// Lunfa: the store an envelope was decrypted through, holding back what the decrypt
+/// changed until the message is saved (manager/deferred.rs).
+enum Opened<A, P> {
+    Aci(Deferred<A>, Held),
+    Pni(Deferred<P>, Held),
+}
+
+impl<A, P> Opened<A, P>
+where
+    A: libsignal_service::protocol::ProtocolStore
+        + libsignal_service::protocol::SenderKeyStore
+        + Clone,
+    P: libsignal_service::protocol::ProtocolStore
+        + libsignal_service::protocol::SenderKeyStore
+        + Clone,
+{
+    /// Writes what the decrypt changed, lets the session lock go, then acknowledges the
+    /// envelope: the server deletes it only once nothing about it is left to save.
+    async fn finish(self, ack: Ack) {
+        match self {
+            Self::Aci(store, held) => store.write(held).await,
+            Self::Pni(store, held) => store.write(held).await,
+        }
+        ack.send();
+    }
+}
+
+/// Whether opening an envelope failed because it was opened before: a copy the server
+/// sent again because the process stopped after handling it, before acknowledging it.
+fn is_duplicate(error: &ServiceError) -> bool {
+    use libsignal_service::protocol::SignalProtocolError::DuplicatedMessage;
+    match error {
+        ServiceError::SignalProtocolError(DuplicatedMessage(..)) => true,
+        ServiceError::SealedSenderDecryptionError(error) => {
+            matches!(error.inner, DuplicatedMessage(..))
+        }
+        _ => false,
     }
 }
 

@@ -1,6 +1,7 @@
 //! Signal manager and its states
 
 mod confirmation;
+mod deferred;
 mod linking;
 mod registered;
 mod registration;
