@@ -803,37 +803,31 @@ impl<S: Store> Manager<S, Registered> {
                                     // steps below), so the gap between decrypting it (which moves its
                                     // session on: a copy could never be read again) and saving it is
                                     // short. A long text is saved again below with its whole body.
-                                    let saved =
-                                        match state.manager.identified_websocket(false).await {
-                                            Ok(mut websocket) => {
-                                                save_message(
-                                                    &mut state.manager.store,
-                                                    &mut websocket,
-                                                    content.clone(),
-                                                    None,
-                                                )
-                                                .await
-                                            }
-                                            Err(error) => Err(error),
-                                        };
-                                    match saved {
-                                        // Lunfa: a delivery receipt only once it's saved.
-                                        Ok(()) => {
-                                            if let Some(timestamp) =
-                                                delivery_receipt_timestamp(&content)
-                                            {
-                                                state.queue_delivery_receipt(
-                                                    content.metadata.sender,
-                                                    timestamp,
-                                                );
-                                            }
-                                        }
-                                        Err(error) => {
-                                            error!(%error, "error saving message to store")
-                                        }
+                                    // The socket is only for the profile fetch it starts: the save
+                                    // never waits on the network.
+                                    let mut websocket = state.websocket.clone();
+                                    let saved = save_message(
+                                        &mut state.manager.store,
+                                        Some(&mut websocket),
+                                        content.clone(),
+                                        None,
+                                    )
+                                    .await;
+                                    if let Err(error) = saved {
+                                        // Lunfa: nothing written, nothing acknowledged: the copy
+                                        // the server sends again decrypts as this one did.
+                                        error!(%error, "error saving message to store; it will come again");
+                                        drop(opened);
+                                        drop(ack);
+                                        continue;
                                     }
-                                    // Saved, or it never will be: its session has moved on, so
-                                    // a second copy couldn't be decrypted either.
+                                    // Lunfa: a delivery receipt only once it's saved.
+                                    if let Some(timestamp) = delivery_receipt_timestamp(&content) {
+                                        state.queue_delivery_receipt(
+                                            content.metadata.sender,
+                                            timestamp,
+                                        );
+                                    }
                                     opened.finish(ack).await;
 
                                     if let ContentBody::SynchronizeMessage(SyncMessage {
@@ -1207,19 +1201,14 @@ impl<S: Store> Manager<S, Registered> {
                                     }
 
                                     if long_text {
-                                        let saved =
-                                            match state.manager.identified_websocket(false).await {
-                                                Ok(mut websocket) => {
-                                                    save_message(
-                                                        &mut state.manager.store,
-                                                        &mut websocket,
-                                                        content.clone(),
-                                                        None,
-                                                    )
-                                                    .await
-                                                }
-                                                Err(error) => Err(error),
-                                            };
+                                        let mut websocket = state.websocket.clone();
+                                        let saved = save_message(
+                                            &mut state.manager.store,
+                                            Some(&mut websocket),
+                                            content.clone(),
+                                            None,
+                                        )
+                                        .await;
                                         if let Err(error) = saved {
                                             error!(%error, "error saving a long text's whole body");
                                         }
@@ -1236,6 +1225,13 @@ impl<S: Store> Manager<S, Registered> {
                                 Err(error) if is_duplicate(&error) => {
                                     debug!("envelope already handled, skipping the copy");
                                     opened.finish(ack).await;
+                                }
+                                // Lunfa: the store failed (busy, disk): don't acknowledge, so it
+                                // comes again and gets another try.
+                                Err(error) if is_store_failure(&error) => {
+                                    error!(%error, "could not open an envelope for a store error; it will come again");
+                                    drop(opened);
+                                    drop(ack);
                                 }
                                 Err(error) => {
                                     // It can't be decrypted on a second try either.
@@ -1417,7 +1413,7 @@ impl<S: Store> Manager<S, Registered> {
         let mut identified_websocket = self.identified_websocket(false).await?;
         save_message(
             &mut self.store,
-            &mut identified_websocket,
+            Some(&mut identified_websocket),
             content.clone(),
             Some(thread),
         )
@@ -1764,7 +1760,7 @@ impl<S: Store> Manager<S, Registered> {
             let mut identified_websocket = self.identified_websocket(false).await?;
             save_message(
                 &mut self.store,
-                &mut identified_websocket,
+                Some(&mut identified_websocket),
                 content.clone(),
                 Some(thread),
             )
@@ -2171,7 +2167,7 @@ impl<S: Store> Manager<S, Registered> {
         let mut identified_websocket = self.identified_websocket(false).await?;
         save_message(
             &mut self.store,
-            &mut identified_websocket,
+            Some(&mut identified_websocket),
             content.clone(),
             None,
         )
@@ -2720,9 +2716,15 @@ async fn download_sticker<C: ContentsStore>(
     Ok(ciphertext)
 }
 
+/// Lunfa: each envelope with what acknowledges it, sent once it's saved.
+type EncryptedMessages = Pin<Box<dyn Stream<Item = Result<(Incoming, Ack), ServiceError>> + Send>>;
+
 struct StreamState<S: Store> {
     manager: Manager<S, Registered>,
-    encrypted_messages: Pin<Box<dyn Stream<Item = Result<(Incoming, Ack), ServiceError>> + Send>>,
+    encrypted_messages: EncryptedMessages,
+    /// Lunfa: the socket the messages come on, for what saving one starts (a profile
+    /// fetch), so the save itself never waits to connect.
+    websocket: SignalWebSocket<websocket::Identified>,
     groups_manager: GroupsManager<InMemoryCredentialsCache>,
     message_sender: MessageSender<S::AciStore>,
     /// Delivery receipts batched while the queued messages are drained.
@@ -2742,6 +2744,7 @@ impl<S: Store> StreamState<S> {
         identified_websocket: SignalWebSocket<websocket::Identified>,
     ) -> Result<Self, Error<S::Error>> {
         Ok(Self {
+            websocket: identified_websocket.clone(),
             encrypted_messages: Box::pin(
                 MessagePipe::from_socket(identified_websocket).stream_acked_later(),
             ),
@@ -2789,6 +2792,7 @@ impl<S: Store> StreamState<S> {
     async fn reconnect_identified_websocket(&mut self) -> Result<(), Error<S::Error>> {
         let ws = self.manager.identified_websocket(true).await?;
         self.message_sender = self.manager.new_message_sender().await?;
+        self.websocket = ws.clone();
         self.encrypted_messages = Box::pin(MessagePipe::from_socket(ws).stream_acked_later());
         // The new socket drains its own queue first.
         self.queue_empty = false;
@@ -2808,19 +2812,37 @@ impl<A, P> Opened<A, P>
 where
     A: libsignal_service::protocol::ProtocolStore
         + libsignal_service::protocol::SenderKeyStore
+        + crate::store::ProtocolWrites
         + Clone,
     P: libsignal_service::protocol::ProtocolStore
         + libsignal_service::protocol::SenderKeyStore
+        + crate::store::ProtocolWrites
         + Clone,
 {
     /// Writes what the decrypt changed, lets the session lock go, then acknowledges the
     /// envelope: the server deletes it only once nothing about it is left to save.
     async fn finish(self, ack: Ack) {
-        match self {
+        let written = match self {
             Self::Aci(store, held) => store.write(held).await,
             Self::Pni(store, held) => store.write(held).await,
+        };
+        // Not written: not acknowledged either, so the copy decrypts as this one did.
+        if written.is_ok() {
+            ack.send();
         }
-        ack.send();
+    }
+}
+
+/// Whether opening an envelope failed because the store did, not the envelope (the SQLite
+/// store reports its errors as `InvalidState("sqlite", ..)`).
+fn is_store_failure(error: &ServiceError) -> bool {
+    use libsignal_service::protocol::SignalProtocolError::InvalidState;
+    match error {
+        ServiceError::SignalProtocolError(InvalidState("sqlite", _)) => true,
+        ServiceError::SealedSenderDecryptionError(error) => {
+            matches!(error.inner, InvalidState("sqlite", _))
+        }
+        _ => false,
     }
 }
 
@@ -2911,7 +2933,8 @@ fn blocked_sync_message(blocked: &[Thread]) -> sync_message::Blocked {
 /// This is required when storing outgoing messages, as in this case the appropriate storage place cannot be derived from the message itself.
 async fn save_message<S: Store>(
     store: &mut S,
-    identified_websocket: &mut websocket::SignalWebSocket<websocket::Identified>,
+    // Lunfa: None skips the profile fetch a new profile key starts.
+    identified_websocket: Option<&mut websocket::SignalWebSocket<websocket::Identified>>,
     message: Content,
     override_thread: Option<Thread>,
 ) -> Result<(), Error<S::Error>> {
@@ -2945,7 +2968,10 @@ async fn save_message<S: Store>(
             ..
         }) => {
             // update recipient profile key if changed
-            if let Some(profile_key_bytes) = profile_key.clone().and_then(|p| p.try_into().ok()) {
+            if let (Some(profile_key_bytes), Some(identified_websocket)) = (
+                profile_key.clone().and_then(|p| p.try_into().ok()),
+                identified_websocket.as_deref(),
+            ) {
                 let sender = message.metadata.sender;
                 let profile_key = ProfileKey::create(profile_key_bytes);
                 debug!(sender = %sender.service_id_string(), "inserting profile key for");

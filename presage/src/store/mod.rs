@@ -471,6 +471,40 @@ pub trait ContentsStore: Send + Sync {
     ) -> impl Future<Output = Result<Self::StickerPacksIter, Self::ContentsStoreError>>;
 }
 
+/// Lunfa: a write a decrypt makes to the protocol store, held back until its message is
+/// saved (`manager/deferred.rs`).
+pub enum ProtocolWrite {
+    Identity(
+        libsignal_service::protocol::ProtocolAddress,
+        libsignal_service::protocol::IdentityKey,
+    ),
+    SenderKey(
+        libsignal_service::protocol::ProtocolAddress,
+        libsignal_service::prelude::Uuid,
+        libsignal_service::protocol::SenderKeyRecord,
+    ),
+    Session(
+        libsignal_service::protocol::ProtocolAddress,
+        Box<libsignal_service::protocol::SessionRecord>,
+    ),
+    RemovePreKey(libsignal_service::protocol::PreKeyId),
+    KyberUsed(
+        libsignal_service::protocol::KyberPreKeyId,
+        libsignal_service::protocol::SignedPreKeyId,
+        libsignal_service::protocol::PublicKey,
+    ),
+}
+
+/// Lunfa: makes a decrypt's held-back writes all at once: all of them or, if the process
+/// stops, none, so a message sent again decrypts as the first copy did.
+#[async_trait::async_trait(?Send)]
+pub trait ProtocolWrites {
+    async fn write_all(
+        &mut self,
+        writes: Vec<ProtocolWrite>,
+    ) -> Result<(), libsignal_service::protocol::SignalProtocolError>;
+}
+
 /// The manager store trait combining all other stores into a single one
 pub trait Store:
     StateStore<StateStoreError = Self::Error>
@@ -486,6 +520,7 @@ pub trait Store:
         + PreKeysStore
         + SenderKeyStore
         + SessionStoreExt
+        + ProtocolWrites
         + Send
         + Sync
         + Clone;
@@ -493,6 +528,7 @@ pub trait Store:
         + PreKeysStore
         + SenderKeyStore
         + SessionStoreExt
+        + ProtocolWrites
         + Send
         + Sync
         + Clone;

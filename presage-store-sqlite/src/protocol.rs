@@ -14,7 +14,7 @@ use presage::{
         push_service::DEFAULT_DEVICE_ID,
     },
     model::identity::OnNewIdentity,
-    store::StateStore,
+    store::{ProtocolWrite, ProtocolWrites, StateStore},
 };
 use sqlx::{SqliteExecutor, query, query_scalar};
 use tracing::warn;
@@ -45,40 +45,18 @@ impl IdentityType {
 
 impl ProtocolStore for SqliteProtocolStore {}
 
-#[async_trait(?Send)]
-impl SessionStore for SqliteProtocolStore {
-    /// Look up the session corresponding to `address`.
-    async fn load_session(
+/// Lunfa: the writes a decrypt makes, each on a connection the caller gives, so that
+/// [`ProtocolWrites::write_all`] makes them all in one transaction.
+impl SqliteProtocolStore {
+    async fn store_session_in(
         &self,
-        address: &ProtocolAddress,
-    ) -> Result<Option<SessionRecord>, SignalProtocolError> {
-        let device_id: u8 = address.device_id().into();
-        let address = address.name();
-        query!(
-            "SELECT record FROM sessions
-            WHERE address = ? AND device_id = ? AND identity = ?",
-            address,
-            device_id,
-            self.identity,
-        )
-        .fetch_optional(&self.store.db)
-        .await
-        .into_protocol_error()?
-        .map(|record| SessionRecord::deserialize(&record.record))
-        .transpose()
-    }
-
-    /// Set the entry for `address` to the value of `record`.
-    async fn store_session(
-        &mut self,
+        transaction: &mut sqlx::SqliteConnection,
         address: &ProtocolAddress,
         record: &SessionRecord,
     ) -> Result<(), SignalProtocolError> {
         let device_id: u8 = address.device_id().into();
         let address = address.name();
         let record = record.serialize()?;
-
-        let mut transaction = self.store.begin_write().await.into_protocol_error()?;
 
         // Note: It is faster to do the update in a separate query and only insert the record if
         // the update did not do anything.
@@ -108,9 +86,220 @@ impl SessionStore for SqliteProtocolStore {
             .into_protocol_error()?;
         }
 
-        transaction.commit().await.into_protocol_error()?;
+        Ok(())
+    }
+
+    async fn remove_pre_key_in<'e>(
+        &self,
+        executor: impl SqliteExecutor<'e>,
+        prekey_id: PreKeyId,
+    ) -> Result<(), SignalProtocolError> {
+        let id: u32 = prekey_id.into();
+        query!(
+            "DELETE FROM pre_keys WHERE id = ? AND identity = ?",
+            id,
+            self.identity
+        )
+        .execute(executor)
+        .await
+        .into_protocol_error()?;
+        Ok(())
+    }
+
+    async fn mark_kyber_pre_key_used_in(
+        &self,
+        transaction: &mut sqlx::SqliteConnection,
+        kyber_prekey_id: KyberPreKeyId,
+        ec_prekey_id: SignedPreKeyId,
+        base_key: &PublicKey,
+    ) -> Result<(), SignalProtocolError> {
+        let kyber_prekey_id: u32 = kyber_prekey_id.into();
+
+        // Check whether key is last resort
+        let is_last_resort = query_scalar!(
+            "SELECT is_last_resort FROM kyber_pre_keys WHERE id = ? and identity = ?",
+            kyber_prekey_id,
+            self.identity,
+        )
+        .fetch_one(&mut *transaction)
+        .await
+        .into_protocol_error()?;
+
+        if is_last_resort {
+            // Mark last-resort keys as used with the corresponding ec_prekey_id and base_key in base_keys_seen table.
+
+            let ec_prekey_id: u32 = ec_prekey_id.into();
+            let base_key = base_key.serialize();
+
+            let result = query!(
+                "INSERT INTO base_keys_seen (kyber_pre_key_id, signed_pre_key_id, identity, base_key)
+                VALUES (?1, ?2, ?3, ?4)",
+                kyber_prekey_id,
+                ec_prekey_id,
+                self.identity,
+                base_key
+            )
+            .execute(&mut *transaction)
+            .await;
+
+            if matches!(result, Err(sqlx::Error::Database(ref e)) if e.kind() == sqlx::error::ErrorKind::UniqueViolation)
+            {
+                return Err(SignalProtocolError::InvalidMessage(
+                    CiphertextMessageType::PreKey,
+                    "reused base key".to_owned(),
+                ));
+            }
+
+            result.into_protocol_error()?;
+        } else {
+            // Delete only one-time (i.e. non-last-resort) pre keys.
+            query!(
+                "DELETE FROM kyber_pre_keys WHERE id = ? AND identity = ? AND is_last_resort = FALSE",
+                kyber_prekey_id,
+                self.identity,
+            )
+            .execute(&mut *transaction)
+            .await
+            .into_protocol_error()?;
+        }
 
         Ok(())
+    }
+
+    async fn save_identity_in(
+        &self,
+        tx: &mut sqlx::SqliteConnection,
+        address: &ProtocolAddress,
+        identity: &IdentityKey,
+    ) -> Result<IdentityChange, SignalProtocolError> {
+        let address = address.name();
+        let bytes = identity.serialize();
+
+        // Note: It is faster to do the update in a separate query and only insert the record if
+        // the update did not do anything.
+        let is_replaced = query!(
+            "UPDATE identities SET record = ?3
+            WHERE address = ?1 AND identity = ?2",
+            address,
+            self.identity,
+            bytes,
+        )
+        .execute(&mut *tx)
+        .await
+        .into_protocol_error()?
+        .rows_affected()
+            != 0;
+
+        if !is_replaced {
+            query!(
+                "INSERT INTO identities (address, identity, record)
+                VALUES (?1, ?2, ?3)",
+                address,
+                self.identity,
+                bytes,
+            )
+            .execute(&mut *tx)
+            .await
+            .into_protocol_error()?;
+        }
+
+        Ok(if is_replaced {
+            IdentityChange::ReplacedExisting
+        } else {
+            IdentityChange::NewOrUnchanged
+        })
+    }
+
+    async fn store_sender_key_in<'e>(
+        &self,
+        executor: impl SqliteExecutor<'e>,
+        sender: &ProtocolAddress,
+        distribution_id: Uuid,
+        record: &SenderKeyRecord,
+    ) -> Result<(), SignalProtocolError> {
+        let address = sender.name();
+        let device_id: u8 = sender.device_id().into();
+        let record = record.serialize()?;
+        query!(
+            "INSERT INTO sender_keys
+            (address, device_id, identity, distribution_id, record)
+            VALUES (?1, ?2, ?3, ?4, ?5)
+            ON CONFLICT DO UPDATE SET record = ?5",
+            address,
+            device_id,
+            self.identity,
+            distribution_id,
+            record,
+        )
+        .execute(executor)
+        .await
+        .into_protocol_error()?;
+        Ok(())
+    }
+}
+
+#[async_trait(?Send)]
+impl ProtocolWrites for SqliteProtocolStore {
+    async fn write_all(&mut self, writes: Vec<ProtocolWrite>) -> Result<(), SignalProtocolError> {
+        let mut tx = self.store.begin_write().await.into_protocol_error()?;
+        for write in writes {
+            match write {
+                ProtocolWrite::Identity(address, identity) => {
+                    self.save_identity_in(&mut tx, &address, &identity).await?;
+                }
+                ProtocolWrite::SenderKey(sender, distribution_id, record) => {
+                    self.store_sender_key_in(&mut *tx, &sender, distribution_id, &record)
+                        .await?;
+                }
+                ProtocolWrite::Session(address, record) => {
+                    self.store_session_in(&mut tx, &address, &record).await?;
+                }
+                ProtocolWrite::RemovePreKey(id) => {
+                    self.remove_pre_key_in(&mut *tx, id).await?;
+                }
+                ProtocolWrite::KyberUsed(id, signed, base_key) => {
+                    self.mark_kyber_pre_key_used_in(&mut tx, id, signed, &base_key)
+                        .await?;
+                }
+            }
+        }
+        tx.commit().await.into_protocol_error()
+    }
+}
+
+#[async_trait(?Send)]
+impl SessionStore for SqliteProtocolStore {
+    /// Look up the session corresponding to `address`.
+    async fn load_session(
+        &self,
+        address: &ProtocolAddress,
+    ) -> Result<Option<SessionRecord>, SignalProtocolError> {
+        let device_id: u8 = address.device_id().into();
+        let address = address.name();
+        query!(
+            "SELECT record FROM sessions
+            WHERE address = ? AND device_id = ? AND identity = ?",
+            address,
+            device_id,
+            self.identity,
+        )
+        .fetch_optional(&self.store.db)
+        .await
+        .into_protocol_error()?
+        .map(|record| SessionRecord::deserialize(&record.record))
+        .transpose()
+    }
+
+    /// Set the entry for `address` to the value of `record`.
+    async fn store_session(
+        &mut self,
+        address: &ProtocolAddress,
+        record: &SessionRecord,
+    ) -> Result<(), SignalProtocolError> {
+        let mut transaction = self.store.begin_write().await.into_protocol_error()?;
+        self.store_session_in(&mut transaction, address, record)
+            .await?;
+        transaction.commit().await.into_protocol_error()
     }
 }
 
@@ -208,16 +397,7 @@ impl PreKeyStore for SqliteProtocolStore {
 
     /// Remove the entry for `prekey_id`.
     async fn remove_pre_key(&mut self, prekey_id: PreKeyId) -> Result<(), SignalProtocolError> {
-        let id: u32 = prekey_id.into();
-        query!(
-            "DELETE FROM pre_keys WHERE id = ? AND identity = ?",
-            id,
-            self.identity
-        )
-        .execute(&self.store.db)
-        .await
-        .into_protocol_error()?;
-        Ok(())
+        self.remove_pre_key_in(&self.store.db, prekey_id).await
     }
 }
 
@@ -560,60 +740,9 @@ impl KyberPreKeyStore for SqliteProtocolStore {
         base_key: &PublicKey,
     ) -> Result<(), SignalProtocolError> {
         let mut transaction = self.store.begin_write().await.into_protocol_error()?;
-
-        let kyber_prekey_id: u32 = kyber_prekey_id.into();
-
-        // Check whether key is last resort
-        let is_last_resort = query_scalar!(
-            "SELECT is_last_resort FROM kyber_pre_keys WHERE id = ? and identity = ?",
-            kyber_prekey_id,
-            self.identity,
-        )
-        .fetch_one(&mut *transaction)
-        .await
-        .into_protocol_error()?;
-
-        if is_last_resort {
-            // Mark last-resort keys as used with the corresponding ec_prekey_id and base_key in base_keys_seen table.
-
-            let ec_prekey_id: u32 = ec_prekey_id.into();
-            let base_key = base_key.serialize();
-
-            let result = query!(
-                "INSERT INTO base_keys_seen (kyber_pre_key_id, signed_pre_key_id, identity, base_key)
-                VALUES (?1, ?2, ?3, ?4)",
-                kyber_prekey_id,
-                ec_prekey_id,
-                self.identity,
-                base_key
-            )
-            .execute(&mut *transaction)
-            .await;
-
-            if matches!(result, Err(sqlx::Error::Database(ref e)) if e.kind() == sqlx::error::ErrorKind::UniqueViolation)
-            {
-                return Err(SignalProtocolError::InvalidMessage(
-                    CiphertextMessageType::PreKey,
-                    "reused base key".to_owned(),
-                ));
-            }
-
-            result.into_protocol_error()?;
-        } else {
-            // Delete only one-time (i.e. non-last-resort) pre keys.
-            query!(
-                "DELETE FROM kyber_pre_keys WHERE id = ? AND identity = ? AND is_last_resort = FALSE",
-                kyber_prekey_id,
-                self.identity,
-            )
-            .execute(&mut *transaction)
-            .await
-            .into_protocol_error()?;
-        }
-
-        transaction.commit().await.into_protocol_error()?;
-
-        Ok(())
+        self.mark_kyber_pre_key_used_in(&mut transaction, kyber_prekey_id, ec_prekey_id, base_key)
+            .await?;
+        transaction.commit().await.into_protocol_error()
     }
 }
 
@@ -775,46 +904,10 @@ impl IdentityKeyStore for SqliteProtocolStore {
         address: &ProtocolAddress,
         identity: &IdentityKey,
     ) -> Result<IdentityChange, SignalProtocolError> {
-        let address = address.name();
-        let bytes = identity.serialize();
-
         let mut tx = self.store.begin_write().await.into_protocol_error()?;
-
-        // Note: It is faster to do the update in a separate query and only insert the record if
-        // the update did not do anything.
-        let is_replaced = query!(
-            "UPDATE identities SET record = ?3
-            WHERE address = ?1 AND identity = ?2",
-            address,
-            self.identity,
-            bytes,
-        )
-        .execute(&mut *tx)
-        .await
-        .into_protocol_error()?
-        .rows_affected()
-            != 0;
-
-        if !is_replaced {
-            query!(
-                "INSERT INTO identities (address, identity, record)
-                VALUES (?1, ?2, ?3)",
-                address,
-                self.identity,
-                bytes,
-            )
-            .execute(&mut *tx)
-            .await
-            .into_protocol_error()?;
-        }
-
+        let change = self.save_identity_in(&mut tx, address, identity).await?;
         tx.commit().await.into_protocol_error()?;
-
-        Ok(if is_replaced {
-            IdentityChange::ReplacedExisting
-        } else {
-            IdentityChange::NewOrUnchanged
-        })
+        Ok(change)
     }
 
     /// Return whether an identity is trusted for the role specified by `direction`.
@@ -879,24 +972,8 @@ impl SenderKeyStore for SqliteProtocolStore {
         distribution_id: Uuid,
         record: &SenderKeyRecord,
     ) -> Result<(), SignalProtocolError> {
-        let address = sender.name();
-        let device_id: u8 = sender.device_id().into();
-        let record = record.serialize()?;
-        query!(
-            "INSERT INTO sender_keys
-            (address, device_id, identity, distribution_id, record)
-            VALUES (?1, ?2, ?3, ?4, ?5)
-            ON CONFLICT DO UPDATE SET record = ?5",
-            address,
-            device_id,
-            self.identity,
-            distribution_id,
-            record,
-        )
-        .execute(&self.store.db)
-        .await
-        .into_protocol_error()?;
-        Ok(())
+        self.store_sender_key_in(&self.store.db, sender, distribution_id, record)
+            .await
     }
 
     /// Look up the entry corresponding to `(sender, distribution_id)`.

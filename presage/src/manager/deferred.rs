@@ -24,16 +24,9 @@ use libsignal_service::protocol::{
 use libsignal_service::session_store::SessionLock;
 use tracing::error;
 
-type Result<T> = std::result::Result<T, SignalProtocolError>;
+use crate::store::{ProtocolWrite as Write, ProtocolWrites};
 
-/// A write a decrypt made, kept until [`Deferred::write`].
-enum Write {
-    Session(ProtocolAddress, SessionRecord),
-    RemovePreKey(PreKeyId),
-    KyberUsed(KyberPreKeyId, SignedPreKeyId, PublicKey),
-    Identity(ProtocolAddress, IdentityKey),
-    SenderKey(ProtocolAddress, Uuid, SenderKeyRecord),
-}
+type Result<T> = std::result::Result<T, SignalProtocolError>;
 
 /// `inner`, with the writes a decrypt makes kept back until [`Deferred::write`]. Clones
 /// share the kept writes.
@@ -65,34 +58,30 @@ impl<S: SessionStoreExt> Deferred<S> {
 
 impl<S> Deferred<S>
 where
-    S: SessionStore + PreKeyStore + KyberPreKeyStore + IdentityKeyStore + SenderKeyStore + Clone,
+    S: SessionStore
+        + PreKeyStore
+        + KyberPreKeyStore
+        + IdentityKeyStore
+        + SenderKeyStore
+        + ProtocolWrites
+        + Clone,
 {
-    /// Makes the kept writes, in order, then lets the session lock go. A write that fails
-    /// is logged: the message is saved by now, and the others still go.
-    pub(crate) async fn write(self, held: Held) {
+    /// Makes the kept writes in one transaction, then lets the session lock go. Fails,
+    /// writing none, if the store refuses them: the caller then doesn't acknowledge the
+    /// envelope, and its copy decrypts as this one did.
+    pub(crate) async fn write(self, held: Held) -> std::result::Result<(), SignalProtocolError> {
         let kept = std::mem::take(&mut *self.kept.lock().expect("kept writes"));
         let mut inner = self.inner;
-        for write in kept {
-            let written = match write {
-                Write::Session(address, record) => inner.store_session(&address, &record).await,
-                Write::RemovePreKey(id) => inner.remove_pre_key(id).await,
-                Write::KyberUsed(id, signed, base_key) => {
-                    inner.mark_kyber_pre_key_used(id, signed, &base_key).await
-                }
-                Write::Identity(address, identity) => {
-                    inner.save_identity(&address, &identity).await.map(|_| ())
-                }
-                Write::SenderKey(sender, id, record) => {
-                    inner.store_sender_key(&sender, id, &record).await
-                }
-            };
-            if let Err(error) = written {
-                error!(%error, "could not write what decrypting a message changed");
-            }
+        let written = inner.write_all(kept).await;
+        if let Err(error) = &written {
+            error!(%error, "could not write what decrypting a message changed");
         }
         drop(held);
+        written
     }
+}
 
+impl<S> Deferred<S> {
     fn kept<T>(&self, find: impl Fn(&Write) -> Option<T>) -> Option<T> {
         self.kept
             .lock()
@@ -114,7 +103,7 @@ where
 {
     async fn load_session(&self, address: &ProtocolAddress) -> Result<Option<SessionRecord>> {
         let kept = self.kept(|write| match write {
-            Write::Session(at, record) if at == address => Some(record.clone()),
+            Write::Session(at, record) if at == address => Some(SessionRecord::clone(record)),
             _ => None,
         });
         match kept {
@@ -128,7 +117,7 @@ where
         address: &ProtocolAddress,
         record: &SessionRecord,
     ) -> Result<()> {
-        self.keep(Write::Session(address.clone(), record.clone()));
+        self.keep(Write::Session(address.clone(), Box::new(record.clone())));
         Ok(())
     }
 }
